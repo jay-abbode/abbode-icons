@@ -1,0 +1,60 @@
+ABBODE ICONS - UPLOADS RETRY, AND A FILE THAT DOES NOT REACH DRIVE FAILS THE RUN
+===============================================================================
+
+WHAT HAPPENED (18 Nov, PORTAL send of the padded letter PNGs)
+  Drive answered one upload with "HttpError 503 ... Service Unavailable", a
+  temporary error on Google's side. With the scripts as they were, the upload
+  step prints FAILED for that file, goes on, and ends with exit code 0. The run
+  then shows "Upload ok", files that PNG into NEW OFM with the others and
+  clears PORTAL, while Drive still holds the old PNG. The launcher finishes
+  with "Done. PORTAL is cleared." (Reproduced with the repo's scripts against a
+  stand-in for Drive: 8 checks.)
+
+WHAT CHANGED
+  1. A refused file is sent again by the upload step: up to 5 tries, pausing
+     about 2, 4, 8 and 16 seconds in between. Covers Drive's 5xx answers, rate
+     limits and dropped connections. The console shows it:
+         retrying  Shadow P - Tusk and Navy.png in 2s (try 1 of 5 failed: 503 Service Unavailable)
+         replaced  Shadow P - Tusk and Navy.png  (took 2 tries)
+     Errors that cannot recover (no permission, file not found) are not retried.
+  2. A file that still does not go through fails the run. The upload step ends
+     with an UPLOAD FAILED block and exit code 2. The run ends with RUN FAILED
+     and lists each file with the reason.
+  3. PORTAL keeps exactly the files that did not reach Drive. Everything that
+     did upload is filed away as before. Run the send again: it sends just those.
+  4. If 3 files in a row fail all 5 tries, Drive or the connection is down. The
+     upload stops there, after about a minute and a half, instead of pausing on
+     every remaining file. The files it did not try are listed and stay in PORTAL.
+  5. PORTAL send only: a file that is skipped because Drive holds two files
+     with its name (or because that file type's folder ID is not set) now counts
+     as not sent. The run fails and the file stays in PORTAL. Before, it was
+     filed away as if it had been sent. In a normal run this skip is still a
+     warning, as before.
+  6. A retry never makes a second copy in Drive: before re-sending a brand-new
+     file it looks for one the first try may have stored and overwrites that one.
+  7. "Icon Edit - PORTAL SEND.bat" and "Add Icons - 2 RUN (apply).bat" end with
+     NOT DONE instead of Done when the run ends with an error (a failed step,
+     an empty PORTAL, or answering anything but yes).
+
+IF YOU RUN THE LAUNCHERS FROM COPIES OUTSIDE THE REPO FOLDER (e.g. the desktop)
+  Copy the two .bat files from this ZIP over those copies too.
+
+TESTED
+  Python: 74 checks with a stand-in for Drive (the real Google error and upload
+  classes), plus 21 checks with add_icons.py and upload_icons.py started as real
+  processes the way the launcher starts them.
+  Launchers: run under Wine's command shell with a stand-in python.exe
+  (exit 0 -> Done, exit 1 or 2 -> NOT DONE). Not run on Windows. In the test
+  copies the "Could not find the icon app folder" part of the cd line was taken
+  out, because Wine runs that part even when the folder is found; that line is
+  the same as in the repo.
+
+FILES IN THIS ZIP (extract into the repo root, overwrite)
+  scripts/upload_icons/upload_icons.py
+  scripts/add_icons/add_icons.py
+  scripts/add_icons/README.md
+  Icon Edit - PORTAL SEND.bat
+  Add Icons - 2 RUN (apply).bat
+  UPLOAD_RETRY.txt
+
+NO VERCEL REDEPLOY - local scripts only.

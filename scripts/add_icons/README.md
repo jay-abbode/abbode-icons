@@ -117,6 +117,54 @@ backfills, re-crops the PNG, and updates tags — then **files the files back**
 into the launchpad (PNGs + OFMs → `NEW OFM`, DSTs → `NEW DST`, overwriting the
 old versions) and leaves PORTAL empty.
 
+**If a file doesn't upload.** Drive sometimes refuses a file (a 503 "Service
+Unavailable", a rate limit, a dropped connection). The upload step sends it
+again on its own, up to 5 tries, and the line shows how many it took. If it
+still fails, the run ends with a **RUN FAILED** block that names the file and
+the reason. Everything that did upload is filed away as usual; the files that
+didn't **stay in PORTAL**, so running the send again sends just those.
+
+- If 3 files in a row fail every try, Drive (or the connection) is down: the
+  upload stops there and the files it did not try stay in PORTAL too.
+- A PORTAL file that is skipped because Drive holds two files with its name is
+  treated the same way: the run fails and the file stays in PORTAL until the
+  extra copy is removed from Drive.
+- The same retries apply to the normal (non-PORTAL) run. A file that fails
+  there is not recorded as uploaded, so the next run picks it up.
+- The **SEND** and **RUN (apply)** launchers end with **NOT DONE** instead of
+  **Done** when the run ends with an error.
+
+**Backups and UNDO.** Before the upload step overwrites a file in Drive it
+saves the copy Drive holds into `ICON BACKUPS\<date_time>\`, beside
+`ICON LAUNCHPAD` (set `BACKUP_DIR` in `.env.local` to move it). A file is not
+overwritten unless its backup is on disk first. One folder per push: a push
+that fails part-way and is sent again keeps filling the same folder, and the
+first copy saved for a file is the one kept. The normal (non-PORTAL) run saves
+what it overwrites the same way.
+
+- **Undo the last push:** double-click **PORTAL – UNDO**, or run
+  `python scripts\add_icons\add_icons.py --undo --apply`. The saved copies go
+  back into the same Drive files (links keep working) and into the launchpad,
+  and Color Stops are recomputed for those icons. `--undo` alone previews it.
+- **An older push:** `--undo-from "<backup folder name>" --apply`.
+- An undo saves what it overwrites into a backup folder of its own, so it can
+  be reversed with `--undo-from`.
+- Files a push added new have no earlier copy: an undo lists them and leaves
+  them. Rows a push added to MASTER stay too.
+- Backup folders are never deleted. Remove old ones by hand.
+
+**Filing.** After a send, each file replaces the old copy of the same name
+wherever that copy sits under `NEW OFM` / `NEW DST`, subfolders included (every
+copy, if there are several). A name with no copy yet goes in loose.
+
+**One name in two PORTAL folders.** Identical copies are sent once. Copies that
+differ are not sent: the run fails, names the folders, and both stay in PORTAL.
+
+A file Drive already holds byte for byte is not sent again (it still counts as
+sent for the crop and Color Stops steps), so sending again after a push that
+failed or was cut off sends only what is missing. After each upload Drive's
+checksum is compared with the file, and a mismatch is sent again.
+
 Preview first with `--portal` (no `--apply`) or the **PORTAL – PREVIEW**
 launcher: it shows exactly what it would push and file away, and changes
 nothing. If PORTAL is empty it just tells you so.

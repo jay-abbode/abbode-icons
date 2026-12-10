@@ -28,6 +28,27 @@ them, color stops reads those just-linked OFMs, auto-crop trims the new/changed
 PNGs, and auto-tag runs before the tags write so new rows reach the sheet in
 the same run.
 
+A file Drive refuses (a 5xx "Service Unavailable", a rate limit, a dropped
+connection) is sent again by the upload step, up to 5 tries. If it still does
+not go through, the run ends as RUN FAILED. In the PORTAL flow the files that
+did upload are filed away as usual and the ones that did not STAY IN PORTAL, so
+running the send again sends just those. The same goes for a PORTAL file the
+upload step skips because its name is duplicated in Drive.
+
+BACKUPS + UNDO. Before the upload step overwrites a Drive file it saves the
+copy Drive holds into a dated folder under ICON BACKUPS (beside ICON LAUNCHPAD;
+set BACKUP_DIR in .env.local to move it). One folder per push. To put a push
+back:
+  python add_icons.py --undo            # preview: which backup, how many files
+  python add_icons.py --undo --apply    # the last push: Drive, the launchpad
+                                        # copies and those icons' Color Stops
+  python add_icons.py --undo-from "<backup folder name>" --apply   # another one
+An undo saves what it overwrites the same way, so it can be reversed.
+
+After a PORTAL send each file replaces the old copy of the same name wherever
+that copy sits under NEW OFM / NEW DST (subfolders included). A name with no
+copy yet goes in loose, as before.
+
 SAFE BY DEFAULT. With no flags this previews all three (a dry run) and writes
 nothing. Add --apply to actually make changes; you're asked to confirm once.
 
@@ -59,9 +80,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -82,6 +105,12 @@ PORTAL_SUBDIR = "PORTAL"          # the edit outbox (empty until you send a chan
 LOCAL_PNG_OFM_SUBDIR = "NEW OFM"  # where PNGs + OFMs are filed after sending
 LOCAL_DST_SUBDIR = "NEW DST"      # where DSTs are filed after sending
 UPLOAD_EXTS = {".ofm", ".dst", ".png"}
+# Dated backups of the Drive files a push overwrites (written by the upload step).
+BACKUP_SUBDIR = "ICON BACKUPS"    # created beside the launchpad, never inside it
+BACKUP_INFO = "backup.json"
+BACKUP_INDEX = "files.jsonl"
+BACKUP_CREATED = "created.jsonl"
+MODE_LABEL = {"portal": "PORTAL send", "launchpad": "normal Add Icons run", "undo": "undo"}
 DEFAULT_CSV = PROJECT_ROOT / "scripts" / "icon_tags" / "tags.csv"
 
 BAR = "=" * 66
@@ -174,8 +203,24 @@ def build_upload(cfg: dict, report_path: str | None,
         argv += ["--png-folder", cfg["png"]]
     if manifest:
         argv += ["--manifest", manifest]
+    if cfg.get("backup_dir"):
+        argv += ["--backup-dir", cfg["backup_dir"]]
     if force:
         argv.append("--force")
+    if report_path:
+        argv += ["--report-json", report_path]
+    if not cfg["apply"]:
+        argv.append("--dry-run")
+    return argv
+
+
+def build_restore(cfg: dict, folder: str, report_path: str | None, manifest: str) -> list[str]:
+    """Upload step in restore mode: put one backup folder's files back into Drive."""
+    argv = [cfg["python"], str(UPLOAD), "--restore", folder, "--creds", cfg["creds"],
+            "--backup-dir", cfg["backup_dir"], "--manifest", manifest]
+    for flag, key in (("--ofm-folder", "ofm"), ("--dst-folder", "dst"), ("--png-folder", "png")):
+        if cfg.get(key):
+            argv += [flag, cfg[key]]
     if report_path:
         argv += ["--report-json", report_path]
     if not cfg["apply"]:
@@ -204,10 +249,12 @@ def _icon_name(fname: str) -> str:
 
 
 def read_ofm_icons(path: str) -> list[str]:
-    """Icon names whose OFM was uploaded/replaced this run (from the upload report)."""
+    """Icon names whose OFM was uploaded/replaced this run, or was found already
+    in Drive with this content (from the upload report)."""
     try:
         d = json.loads(Path(path).read_text(encoding="utf-8"))
-        files = list(d.get("uploaded", [])) + list(d.get("replaced", []))
+        files = (list(d.get("uploaded", [])) + list(d.get("replaced", []))
+                 + list(d.get("identical", [])))
         return sorted({_icon_name(str(n)) for n in files if str(n).lower().endswith(".ofm")})
     except Exception:
         return []
@@ -247,27 +294,172 @@ def portal_files(portal_dir: Path) -> list[Path]:
     return out
 
 
-def file_away(files: list[Path], png_ofm_dir: Path, dst_dir: Path) -> None:
-    """Move each PORTAL file into its launchpad folder, overwriting the old one.
-    PNGs + OFMs -> NEW OFM, DSTs -> NEW DST. Leaves PORTAL empty."""
-    import shutil
+def _same_path(a, b) -> bool:
+    return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
+
+
+def local_copies(roots, skip_dirs=()) -> dict[str, list[Path]]:
+    """lower-case file name -> every copy of it under the filing folders
+    (NEW OFM / NEW DST and their subfolders). PORTAL and the backup folder are
+    never walked."""
+    found: dict[str, list[Path]] = {}
+    walked: set[str] = set()
+    for root in roots:
+        if not Path(root).is_dir():
+            continue
+        for dp, dirs, files in os.walk(root):
+            here = os.path.normcase(os.path.realpath(dp))
+            if here in walked:  # the filing folders overlap: walk each folder once
+                dirs[:] = []
+                continue
+            walked.add(here)
+            dirs[:] = [d for d in dirs
+                       if not any(_same_path(os.path.join(dp, d), sk) for sk in skip_dirs)]
+            for fn in files:
+                if os.path.splitext(fn)[1].lower() in UPLOAD_EXTS:
+                    found.setdefault(fn.lower(), []).append(Path(dp) / fn)
+    return found
+
+
+def _retry_io(action, tries: int = 5, wait: float = 0.4):
+    """Run a file operation. A file that is locked for a moment (Dropbox syncing,
+    antivirus) gets a few more tries before it counts as failed."""
+    for n in range(1, tries + 1):
+        try:
+            return action()
+        except OSError:
+            if n == tries:
+                raise
+            time.sleep(wait * n)
+
+
+def put_file(src: Path, targets: list[Path]) -> None:
+    """Write src over every target. Each target is written beside itself first
+    and swapped in whole, so a target is never left half-written."""
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".filing~")
+        try:
+            _retry_io(lambda: shutil.copy2(str(src), str(tmp)))
+            _retry_io(lambda: os.replace(str(tmp), str(target)))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+def place_files(items: list[tuple[Path, str]], png_ofm_dir: Path, dst_dir: Path,
+                skip_dirs=(), move: bool = True, verb: str = "file away") -> tuple[int, int, int]:
+    """Put each (source file, file name) into the launchpad.
+
+    The file replaces the old copy of that name wherever it sits under NEW OFM /
+    NEW DST, subfolders included, and every copy if there are several, so the
+    folder layout is kept and no older copy is left behind for a later run to
+    send. A name with no copy yet goes loose into NEW OFM (png, ofm) or NEW DST
+    (dst). With move=True the source is removed once every copy is written.
+    Returns (files placed, of those: replaced an existing copy, could not be placed)."""
     png_ofm_dir.mkdir(parents=True, exist_ok=True)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    moved, failed = 0, 0
-    for pp in files:
-        ext = pp.suffix.lower()
-        dest_dir = dst_dir if ext == ".dst" else png_ofm_dir
-        dest = dest_dir / pp.name
+    have = local_copies([png_ofm_dir, dst_dir], skip_dirs)
+    placed = in_place = failed = 0
+    for src, name in items:
+        low = name.lower()
+        targets = [t for t in have.get(low, []) if not _same_path(t, src)]
+        replacing = bool(targets)
+        if not targets:
+            targets = [(dst_dir if low.endswith(".dst") else png_ofm_dir) / name]
         try:
-            if dest.exists():
-                dest.unlink()
-            shutil.move(str(pp), str(dest))
-            moved += 1
+            put_file(src, targets)
+            if move:
+                _retry_io(lambda: os.remove(str(src)))
         except Exception as e:  # noqa: BLE001
             failed += 1
-            print(f"  couldn't file away {pp.name}: {e}")
-    print(f"  Filed away {moved} file(s) into the launchpad; PORTAL is clear."
+            print(f"  couldn't {verb} {name}: {e}")
+            continue
+        have[low] = targets
+        placed += 1
+        in_place += 1 if replacing else 0
+    return placed, in_place, failed
+
+
+def file_away(files: list[Path], png_ofm_dir: Path, dst_dir: Path,
+              left_in_portal: int = 0, skip_dirs=()) -> int:
+    """File each sent PORTAL file into the launchpad (see place_files): it
+    replaces the old copy wherever that sits under NEW OFM / NEW DST, or goes in
+    loose when there is none. Leaves PORTAL empty, unless some files did not
+    upload: those are not passed in and stay in PORTAL. Returns how many files
+    could not be filed; those stay in PORTAL too."""
+    moved, in_place, failed = place_files([(pp, pp.name) for pp in files],
+                                          png_ofm_dir, dst_dir, skip_dirs, move=True)
+    tail = (f"{left_in_portal} file(s) that did not upload stay in PORTAL."
+            if left_in_portal else "PORTAL is clear.")
+    print(f"  Filed away {moved} file(s) into the launchpad; {tail}"
           + (f" ({failed} couldn't be moved.)" if failed else ""))
+    if moved:
+        print(f"  {in_place} replaced the old copy where it sat; "
+              f"{moved - in_place} had no copy yet and went in loose.")
+    return failed
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def backup_rows(folder: Path) -> list[dict]:
+    """Files saved in a backup folder, one per Drive file (the first save of a
+    file is the original)."""
+    rows: dict[str, dict] = {}
+    try:
+        with open(folder / BACKUP_INDEX, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not (isinstance(row, dict) and row.get("id") and row.get("file") and row.get("name")):
+                    continue
+                kept = rows.get(row["id"])
+                if kept is None or not (folder / kept["file"]).is_file():
+                    rows[row["id"]] = row
+    except OSError:
+        pass
+    return list(rows.values())
+
+
+def list_backups(root: Path) -> list[dict]:
+    """Dated backup folders under the backup folder, newest push first."""
+    out = []
+    if root.is_dir():
+        for sub in root.iterdir():
+            info = read_json(sub / BACKUP_INFO) if sub.is_dir() else None
+            if isinstance(info, dict):
+                out.append({"folder": sub, "info": info})
+    out.sort(key=lambda b: (str(b["info"].get("last_run") or b["info"].get("started") or ""),
+                            b["folder"].name), reverse=True)
+    return out
+
+
+def describe_backup(b: dict) -> str:
+    info = b["info"]
+    n = len(backup_rows(b["folder"]))
+    return (f"{b['folder'].name}   {MODE_LABEL.get(info.get('mode'), info.get('mode'))}, "
+            f"{n} file(s), {info.get('status', '?')}")
+
+
+def read_failed_uploads(path: str) -> list[tuple[str, str]]:
+    """(file name, reason) for each file the upload step could not get into
+    Drive, from its report."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        why = d.get("failed_reasons") or {}
+        return [(str(n), str(why.get(n, ""))) for n in d.get("failed", [])]
+    except Exception:
+        return []
 
 
 def read_png_icons(path: str) -> list[str]:
@@ -276,6 +468,136 @@ def read_png_icons(path: str) -> list[str]:
         return list(d.get("png_icons", []))
     except Exception:
         return []
+
+
+# ── undo ────────────────────────────────────────────────────────────────────
+
+def run_undo(args, cfg: dict, local_png_ofm: Path, local_dst: Path, portal_dir: Path,
+             backup_dir: Path, shared_manifest: str) -> None:
+    """Put the files a push overwrote back: in Drive (same file ids), in the
+    launchpad, and recompute Color Stops for the icons whose OFM went back."""
+    backups = list_backups(backup_dir)
+    explicit = bool(args.undo_from)
+    target = None
+    if explicit:
+        cand = Path(args.undo_from)
+        if not (cand.is_absolute() and cand.is_dir()):
+            cand = backup_dir / args.undo_from
+        info = read_json(cand / BACKUP_INFO)
+        if not isinstance(info, dict):
+            sys.exit(f"ERROR: {cand} is not a backup folder (no {BACKUP_INFO} in it).")
+        target = {"folder": cand, "info": info}
+    else:
+        pushes = [b for b in backups if b["info"].get("mode") in ("portal", "launchpad")]
+        target = pushes[0] if pushes else None
+
+    print(f"\n{BAR}\n  UNDO — {'APPLY (writes changes)' if args.apply else 'DRY RUN (preview only)'}\n{BAR}")
+    print(f"  Backups in  : {backup_dir}")
+    if target is None:
+        sys.exit("No backup of a push was found there — nothing to undo.")
+    folder, info = target["folder"], target["info"]
+    rows = backup_rows(folder)
+    kinds = {k: sum(1 for r in rows if r.get("kind") == k) for k in ("ofm", "dst", "png")}
+    print(f"  Using       : {folder.name}")
+    print(f"  Made        : {info.get('started', '?')} by a {MODE_LABEL.get(info.get('mode'), info.get('mode'))}"
+          f" (status: {info.get('status', '?')})")
+    print(f"  Holds       : {len(rows)} Drive file(s) that push overwrote "
+          f"({kinds['ofm']} ofm, {kinds['dst']} dst, {kinds['png']} png)")
+    others = [b for b in backups if not _same_path(b["folder"], folder)]
+    if others:
+        print(f"  Other backups ({len(others)}), newest first:")
+        for b in others[:6]:
+            print(f"      {describe_backup(b)}")
+        if len(others) > 6:
+            print(f"      ... and {len(others) - 6} more")
+        print('  To use one of those: add  --undo-from "<its folder name>"')
+
+    if info.get("status") == "restored" and not explicit:
+        sys.exit(f"\nThat push was already put back ({info.get('restored_at', '?')}) — nothing to undo.")
+    if not rows:
+        sys.exit("\nThat push overwrote nothing (it only added new files) — nothing to put back.")
+
+    do_colormap = not args.skip_color_stops and COLORMAP.exists()
+    if args.apply:
+        print("\nAPPLY MODE — this overwrites those files in Drive and in the launchpad with the saved copies.")
+        if input("Type 'yes' to put them back: ").strip().lower() != "yes":
+            sys.exit("Aborted — nothing changed.")
+
+    child_env = os.environ.copy()
+    child_env["GOOGLE_SHEET_ID"] = cfg["sheet_id"]
+    child_env["GOOGLE_SHEET_TAB"] = cfg["tab"]
+    tmpdir = tempfile.mkdtemp(prefix="add_icons_undo_")
+    report_path = os.path.join(tmpdir, "restore_report.json")
+    results: list[tuple[str, str]] = []
+
+    # 1) Drive
+    drive_status = run_step("Put the saved files back in Drive",
+                            build_restore(cfg, str(folder), report_path if args.apply else None,
+                                          shared_manifest), child_env)
+    results.append(("Drive", drive_status))
+
+    not_back: list[tuple[str, str]] = []
+    report = None
+    if args.apply:
+        report = read_json(report_path)
+        if not isinstance(report, dict):
+            report = {}
+        why = report.get("failed_reasons") or {}
+        not_back = [(str(n), str(why.get(n, ""))) for n in report.get("failed", [])]
+        back = {str(n).lower() for n in list(report.get("restored", [])) + list(report.get("identical", []))}
+
+        # 2) Launchpad: the same saved copies replace the local ones.
+        print(f"\n{BAR}\n  PUTTING THE SAVED COPIES BACK IN THE LAUNCHPAD\n{BAR}")
+        items = [(folder / r["file"], r["name"]) for r in rows if r["name"].lower() in back]
+        placed, in_place, bad = place_files(items, local_png_ofm, local_dst,
+                                            skip_dirs=(portal_dir, backup_dir), move=False,
+                                            verb="put back")
+        print(f"  Put back {placed} file(s) in the launchpad"
+              + (f" ({bad} couldn't be written)." if bad else "."))
+        if placed:
+            print(f"  {in_place} replaced the copy where it sat; "
+                  f"{placed - in_place} had no copy there and went in loose.")
+        results.append(("Launchpad", "ok" if not bad else f"FAILED ({bad} not written)"))
+
+        # 3) Color stops for the icons whose OFM went back.
+        ofm_icons = sorted({_icon_name(r["name"]) for r in rows
+                            if r["name"].lower() in back and r["name"].lower().endswith(".ofm")})
+        if not do_colormap:
+            print("\n=== Color stops: SKIPPED ===")
+            results.append(("Color stops", "skipped"))
+        elif not ofm_icons:
+            print("\n=== Color stops: nothing to do — no OFM was put back ===")
+            results.append(("Color stops", "ok (nothing to do)"))
+        else:
+            cm_file = os.path.join(tmpdir, "colormap_names.json")
+            Path(cm_file).write_text(json.dumps(ofm_icons), encoding="utf-8")
+            results.append(("Color stops", run_step(
+                "Color stops from OFM", build_colormap(cfg, cm_file), child_env)))
+
+    print(f"\n{BAR}\n  SUMMARY — UNDO {'APPLIED' if args.apply else 'DRY RUN'}\n{BAR}")
+    for name, status in results:
+        print(f"  {name:12s} {status}")
+    if not args.apply:
+        print("\nThis was a preview. Re-run with --apply to put the files back.")
+    elif isinstance(report, dict) and report.get("undo_backup"):
+        print(f"\nWhat this undo overwrote is saved in:\n  {report['undo_backup']}")
+        print('To reverse the undo:  python scripts\\add_icons\\add_icons.py --undo-from "'
+              + Path(report["undo_backup"]).name + '" --apply')
+
+    failed = [name for name, status in results if str(status).startswith("FAILED")]
+    if failed:
+        print("\n" + "!" * 64)
+        print(f"  UNDO FAILED — step(s) did not complete: {', '.join(failed)}")
+        print("  Scroll up to that step's output for the exact file + reason.")
+        if not_back:
+            print(f"\n  {len(not_back)} file(s) were NOT put back in Drive:")
+            for n, w in not_back[:40]:
+                print(f"    !! {n}" + (f"  ({w})" if w else ""))
+            if len(not_back) > 40:
+                print(f"    ... and {len(not_back) - 40} more")
+        print("  Run the undo again: files already put back are skipped.")
+        print("!" * 64)
+        sys.exit(1)
 
 
 # ── runner ──────────────────────────────────────────────────────────────────
@@ -334,6 +656,13 @@ def main() -> None:
     p.add_argument("--skip-tags", action="store_true")
     p.add_argument("--print-commands", action="store_true",
                    help="show the sub-commands that would run, then exit")
+    p.add_argument("--backup-dir",
+                   help="folder for the dated backups of overwritten Drive files "
+                        "(default: ICON BACKUPS beside the launchpad, or BACKUP_DIR in .env.local)")
+    p.add_argument("--undo", action="store_true",
+                   help="put back the files the last push overwrote (preview; add --apply to do it)")
+    p.add_argument("--undo-from", metavar="BACKUP_FOLDER",
+                   help="like --undo, for the named backup folder instead of the last push")
     args = p.parse_args()
 
     env_local = load_env_local(ENV_LOCAL)
@@ -351,6 +680,7 @@ def main() -> None:
         "portal_dir": resolve("PORTAL_DIR", None, env_local, None),
         "local_png_ofm": resolve("LOCAL_PNG_OFM_DIR", None, env_local, None),
         "local_dst": resolve("LOCAL_DST_DIR", None, env_local, None),
+        "backup_dir": resolve("BACKUP_DIR", args.backup_dir, env_local, None),
         "overwrite": args.overwrite, "padding": args.padding, "limit": args.limit,
         "no_backup": args.no_backup, "backup_root": args.backup_root,
         "new_status": args.new_status, "new_colorvar": args.new_colorvar,
@@ -370,6 +700,16 @@ def main() -> None:
     local_png_ofm = Path(cfg["local_png_ofm"]) if cfg["local_png_ofm"] else lp / LOCAL_PNG_OFM_SUBDIR
     local_dst = Path(cfg["local_dst"]) if cfg["local_dst"] else lp / LOCAL_DST_SUBDIR
     shared_manifest = str(lp / ".upload_manifest.json")  # PORTAL shares the launchpad's manifest
+    # Backups of overwritten Drive files live beside the launchpad, never inside
+    # it: everything inside the launchpad is scanned for upload.
+    backup_dir = Path(cfg["backup_dir"]) if cfg["backup_dir"] else lp.parent / BACKUP_SUBDIR
+    cfg["backup_dir"] = str(backup_dir)
+
+    if args.undo or args.undo_from:
+        if args.portal:
+            sys.exit("ERROR: --undo cannot be combined with --portal.")
+        run_undo(args, cfg, local_png_ofm, local_dst, portal_dir, backup_dir, shared_manifest)
+        return
 
     pf: list[Path] = []
     if args.portal:
@@ -521,7 +861,9 @@ def main() -> None:
     # Auto-crop's "new" set = newly-linked PNGs (backfill) + changed PNGs (upload).
     # Color stops (regular flow) also needs the upload report for its OFM set.
     want_report = do_crop and not args.crop_all and args.apply
-    want_upload_report = want_report or (do_colormap and not args.portal and args.apply)
+    # Every real run asks the upload step for its report: it also lists the
+    # files that did not reach Drive.
+    want_upload_report = bool(args.apply)
 
     # 1) Upload local files to Drive
     upload_status = "skipped"
@@ -639,12 +981,26 @@ def main() -> None:
         results.append(("Tags", "skipped"))
 
     # PORTAL: file the sent files back into the launchpad (only after a real,
-    # successful upload — so nothing is moved if the push failed).
+    # successful upload — so nothing is moved if the push failed). Files the
+    # upload step could not get into Drive are never filed: they stay in PORTAL
+    # so the next send picks them up.
+    not_sent = read_failed_uploads(upload_report_path) if (do_upload and args.apply) else []
+    not_filed = 0  # sent to Drive, but could not be written into the launchpad
     if args.portal and args.apply:
         if upload_status == "ok":
             print(f"\n{BAR}\n  FILING PORTAL FILES BACK INTO THE LAUNCHPAD\n{BAR}")
-            file_away(portal_files(portal_dir), local_png_ofm, local_dst)
-            results.append(("File away", "ok"))
+            not_filed = file_away(portal_files(portal_dir), local_png_ofm, local_dst,
+                                  skip_dirs=(portal_dir, backup_dir))
+            results.append(("File away", "ok" if not not_filed
+                            else f"FAILED ({not_filed} not filed, still in PORTAL)"))
+        elif not_sent:
+            keep = {n.lower() for n, _why in not_sent}
+            sent = [pp for pp in portal_files(portal_dir) if pp.name.lower() not in keep]
+            print(f"\n{BAR}\n  FILING THE UPLOADED FILES BACK INTO THE LAUNCHPAD\n{BAR}")
+            not_filed = file_away(sent, local_png_ofm, local_dst, left_in_portal=len(keep),
+                                  skip_dirs=(portal_dir, backup_dir))
+            results.append(("File away", f"ok ({len(keep)} left in PORTAL)" if not not_filed
+                            else f"FAILED ({not_filed} not filed, {len(keep)} not sent; all still in PORTAL)"))
         else:
             print("\n=== File away: SKIPPED — upload didn't succeed, leaving PORTAL as-is ===")
             results.append(("File away", "skipped"))
@@ -656,11 +1012,29 @@ def main() -> None:
     if not args.apply:
         print("\nThis was a preview. Re-run with --apply to make the changes.")
 
+    up_report = read_json(upload_report_path) if (do_upload and args.apply) else None
+    if isinstance(up_report, dict) and up_report.get("backup") and up_report.get("backup_files"):
+        print(f"\nThe Drive files this push overwrote ({up_report['backup_files']}) are saved in:\n  {up_report['backup']}")
+        print('To put them back: run "Icon Edit - PORTAL UNDO"  (python scripts\\add_icons\\add_icons.py --undo --apply).')
+
     failed = [name for name, status in results if str(status).startswith("FAILED")]
     if failed:
         print("\n" + "!" * 64)
         print(f"  RUN FAILED — step(s) did not complete: {', '.join(failed)}")
         print("  Scroll up to that step's output for the exact icon + reason.")
+        if not_sent:
+            print(f"\n  {len(not_sent)} file(s) did NOT reach Drive:")
+            for n, why in not_sent[:40]:
+                print(f"    !! {n}" + (f"  ({why})" if why else ""))
+            if len(not_sent) > 40:
+                print(f"    ... and {len(not_sent) - 40} more")
+            if args.portal:
+                print("  They are still in PORTAL. Run the send again to send just these.")
+            else:
+                print("  Run it again: they are still marked as not uploaded.")
+        if not_filed:
+            print(f"\n  {not_filed} file(s) reached Drive but could not be written into the launchpad.")
+            print("  They are still in PORTAL. Run the send again: nothing is re-sent, they are only filed.")
         print("!" * 64)
         sys.exit(1)
 

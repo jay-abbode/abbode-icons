@@ -1,0 +1,81 @@
+ABBODE ICONS - BACKUP BEFORE OVERWRITE, UNDO, FILING IN PLACE
+=============================================================
+
+WHAT CHANGED
+  1. Backup. Before the upload step overwrites a file in Drive, it downloads
+     the copy Drive holds and saves it in
+         ...\File Processing (Don't Open)\ICON BACKUPS\<date_time>\
+     with ofm\, dst\ and png\ inside. A file is not overwritten unless its
+     backup is on disk first. One folder per push: if a push fails part-way and
+     you send again, the same folder keeps filling and the first copy saved for
+     a file is the one kept. PORTAL SEND and the normal RUN both do this.
+  2. Undo. "Icon Edit - PORTAL UNDO.bat" puts the last push back:
+       - Drive: each saved copy goes back into the same file, so links hold.
+       - Launchpad: the same copies replace the ones under NEW OFM / NEW DST.
+       - MASTER: Color Stops / Thread Colors are recomputed for those icons.
+     It shows which backup it will use and asks for  yes  first. What the undo
+     overwrites is saved in a backup folder of its own, so it can be reversed.
+       Preview:        python scripts\add_icons\add_icons.py --undo
+       An older push:  python scripts\add_icons\add_icons.py --undo-from "<backup folder name>" --apply
+  3. Filing. After a send, each file replaces the old copy of the same name
+     wherever that copy sits under NEW OFM / NEW DST, subfolders included, and
+     every copy if there are several. A name with no copy yet goes in loose.
+     Before, the new file always went in loose and a copy inside a subfolder
+     stayed as it was; the next normal RUN then sent that older copy back over
+     the new file in Drive.
+  4. One name in two PORTAL folders. Identical copies are sent once. Copies
+     that differ are not sent: the run fails, names both folders, and the files
+     stay in PORTAL. Before, both were sent and the one read last won.
+  5. A file Drive already holds byte for byte is not sent again, so sending
+     again after a push that failed or was cut off (window closed, PC off)
+     sends only what is missing. The file still counts as sent for the crop
+     and Color Stops steps.
+  6. After each upload Drive's checksum is compared with the file. A mismatch
+     is sent again, and fails the run if it never matches.
+  7. A file that reaches Drive but cannot be written into the launchpad fails
+     the run and stays in PORTAL. Sending again only files it.
+  8. If the backup folder cannot be opened, nothing is sent.
+  9. A backup file that is locked for a moment (Dropbox, a virus scanner) is
+     written on a later try, up to 5.
+
+ALSO IN THIS ZIP: THE 18 NOV UPLOAD-RETRY CHANGE
+  This build sits on top of abbode-icons-upload-retry-v1 (see UPLOAD_RETRY.txt).
+  That change is not on GitHub, so it is included here whether or not it is
+  already on this machine.
+
+WHAT UNDO DOES NOT DO
+  - Files a push added new have no earlier copy. Undo lists them and leaves
+    them in Drive.
+  - Rows a push added to MASTER stay.
+  - Backup folders are never deleted. Remove old ones by hand.
+
+IF YOU RUN THE LAUNCHERS FROM COPIES OUTSIDE THE REPO FOLDER (e.g. the desktop)
+  Copy the three .bat files from this ZIP over those copies too.
+
+TESTED
+  Python: 244 checks against a stand-in for Drive, every call going through
+  the real Google client library. 74 are the upload-retry checks, unchanged;
+  129 cover backup, restore, filing and undo; 41 start add_icons.py and
+  upload_icons.py as real processes the way the launchers start them. All of
+  them also pass on Python 3.8.
+  Size: one run with 6,696 files in 39 folders against the stand-in (send,
+  the normal run after it, undo). After the undo every Drive and launchpad
+  file was byte for byte what it was before the send.
+  Launchers: run under Wine's command shell with a stand-in python.exe
+  (exit 0 -> Done, exit 1 or 2 -> NOT DONE). In the test copies the "Could not
+  find the icon app folder" part of the cd line was taken out, because Wine
+  runs that part even when the folder is found.
+  Not tested: a real Drive, the real MASTER sheet, Windows, how long a push
+  of thousands of files takes.
+
+FILES IN THIS ZIP (extract into the repo root, overwrite)
+  scripts/upload_icons/upload_icons.py
+  scripts/add_icons/add_icons.py
+  scripts/add_icons/README.md
+  Icon Edit - PORTAL SEND.bat
+  Icon Edit - PORTAL UNDO.bat
+  Add Icons - 2 RUN (apply).bat
+  UPLOAD_RETRY.txt
+  PORTAL_BACKUP_UNDO.txt
+
+NO VERCEL REDEPLOY - local scripts only.
