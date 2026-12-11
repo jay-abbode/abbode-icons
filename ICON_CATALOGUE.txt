@@ -1,0 +1,19 @@
+ICON CATALOGUE (PDF) - downloads page
+=====================================
+
+Downloads page (/assets) gets an "Icon catalogue" box with a Download PDF button.
+The PDF: cover ("Abbode Icon Catalogue" + month and year), contents, every active
+icon by category with its image and name, alphabets at the back.
+
+FILES
+  lib/catalogue/                      NEW  the PDF generator (layout, checks, drawing)
+  app/api/catalogue/thumbs/route.ts   NEW  serves the icon images for the PDF
+  components/CatalogueDownloader.tsx  NEW  the box and button
+  app/assets/page.tsx                 EDIT shows the box above the zip export
+
+No new packages, no env vars, no sheet changes. Vercel redeploys on push.
+
+Active = not DRAFT, not ARCHIVED. Collabs are never included.
+An icon whose PNG cannot be loaded is left out and named on the page after the download.
+The PDF is checked before it downloads (margins, overlaps, page breaks, every icon once);
+if a check fails the page shows the reason and nothing downloads.
