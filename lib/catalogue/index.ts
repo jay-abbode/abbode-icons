@@ -24,6 +24,8 @@ export type BuildCatalogueInput = {
   icons: ReadonlyArray<CatalogueSourceIcon>;
   categories: ReadonlyArray<string>;
   alphabetCategories: ReadonlyArray<string>;
+  /** Also include icons still marked DRAFT. */
+  includeDrafts?: boolean;
   /** "December 2026" */
   monthLabel: string;
   fonts: Record<FontKey, Uint8Array>;
@@ -57,7 +59,7 @@ export function catalogueMonthLabel(now: Date = new Date()): string {
 
 export async function buildCataloguePdf(input: BuildCatalogueInput): Promise<BuildCatalogueResult> {
   const model = buildCatalogueModel(input);
-  if (model.counts.total === 0) throw new Error("There are no active icons to put in the catalogue.");
+  if (model.counts.total === 0) throw new Error("There are no icons to put in the catalogue.");
   const measurer = new Measurer(input.fonts);
   const imageSizes = new Map<string, { w: number; h: number }>();
   for (const key of modelImageKeys(model)) {

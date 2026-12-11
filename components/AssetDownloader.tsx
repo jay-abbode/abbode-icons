@@ -5,6 +5,7 @@ import { downloadZip } from "client-zip";
 import type { Icon } from "@/lib/sheets";
 import { isPremadeCategory } from "@/lib/categories";
 import { buildExportVariants, iconFileLabel, fileSafe } from "@/lib/variants";
+import CatalogueDownloader from "./CatalogueDownloader";
 
 /**
  * Bulk asset downloader.
@@ -29,6 +30,8 @@ import { buildExportVariants, iconFileLabel, fileSafe } from "@/lib/variants";
 type Props = {
   icons: Icon[];
   categories: string[];
+  /** Lettering sets (IconCatalog.alphabetCategories). The catalogue PDF lays these out A–Z. */
+  alphabetCategories?: string[];
   /**
    * Slugs of icons added within `newWindowDays`, resolved server-side by
    * lib/iconDates. Passed in rather than computed here because dating an icon
@@ -53,6 +56,7 @@ const CONCURRENCY = 6;
 export default function AssetDownloader({
   icons,
   categories,
+  alphabetCategories = [],
   newSlugs = [],
   newWindowDays = 60,
 }: Props) {
@@ -157,6 +161,16 @@ export default function AssetDownloader({
   function toggleAll() {
     setSelCats(allSelected ? new Set() : new Set(categories));
   }
+
+  // ---- icon catalogue (PDF): the same scope and categories as the zip ----
+  const catalogueCategories = useMemo(
+    () => categories.filter((c) => selCats.has(c)),
+    [categories, selCats]
+  );
+  const catalogueIcons = useMemo(
+    () => catalogueCategories.flatMap((c) => iconsByCategory.get(c) || []),
+    [catalogueCategories, iconsByCategory]
+  );
 
   // ---- the export ----
   function buildTasks(): Task[] {
@@ -554,6 +568,14 @@ export default function AssetDownloader({
           </p>
         )}
       </section>
+
+      <CatalogueDownloader
+        icons={catalogueIcons}
+        categories={catalogueCategories}
+        alphabetCategories={alphabetCategories}
+        includeDrafts={includeDrafts}
+        disabled={running}
+      />
 
       <p className="font-ui max-w-2xl text-xs text-ink-muted">
         The zip is assembled in your browser and saved as a single file once it

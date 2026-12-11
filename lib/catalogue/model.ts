@@ -3,8 +3,9 @@
  * no fonts, no geometry, safe on server and client.
  *
  * Rules (the same ones the rest of the app uses):
- *   - Active icons only: DRAFT and ARCHIVED are left out. Collab designs never
- *     reach this module (they are not in IconCatalog.icons).
+ *   - Only the categories passed in (all of them, or a selection).
+ *   - Active icons; DRAFT only when includeDrafts is set; ARCHIVED never.
+ *     Collab designs never reach this module (they are not in IconCatalog.icons).
  *   - Regular categories in the catalog's own order (alphabetical, Premade
  *     pinned last), icons A–Z inside each, like /browse.
  *   - Lettering sets go in their own Alphabets part after the regular
@@ -73,22 +74,27 @@ export type CatalogueModel = {
 
 export type BuildModelInput = {
   icons: ReadonlyArray<CatalogueSourceIcon>;
-  /** IconCatalog.categories — already in display order. */
+  /** The categories to include, in display order: IconCatalog.categories or a selection from it. */
   categories: ReadonlyArray<string>;
-  /** IconCatalog.alphabetCategories. */
+  /** IconCatalog.alphabetCategories. An included category that is also in here is laid out as a lettering set. */
   alphabetCategories: ReadonlyArray<string>;
+  /** Also include icons still marked DRAFT. */
+  includeDrafts?: boolean;
 };
 
-/** Category whose icons make the cover pattern. Falls back to one icon per category. */
+/** Category whose icons make the cover pattern when it is included. Otherwise icons are taken across what is included. */
 export const COVER_CATEGORY = "Most Popular";
+const COVER_FALLBACK_MAX = 60;
 
 const byName = (a: { name: string }, b: { name: string }) =>
   a.name.localeCompare(b.name, "en", { numeric: true, sensitivity: "base" }) ||
   (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-const isActive = (status: string) => {
+const isIncluded = (status: string, includeDrafts: boolean) => {
   const s = (status || "").trim().toUpperCase();
-  return s !== "DRAFT" && s !== "ARCHIVED";
+  if (s === "ARCHIVED") return false;
+  if (s === "DRAFT") return includeDrafts;
+  return true;
 };
 
 const canon = (s: string) => (s || "").trim().toLowerCase();
@@ -205,8 +211,11 @@ export function buildCatalogueModel(input: BuildModelInput): CatalogueModel {
   const skipped: CatalogueModel["skipped"] = [];
   const byCategory = new Map<string, CatalogueSourceIcon[]>();
 
+  const includeDrafts = input.includeDrafts === true;
+  const wanted = new Set(input.categories);
+
   for (const icon of input.icons) {
-    if (!isActive(icon.status)) continue;
+    if (!wanted.has(icon.category) || !isIncluded(icon.status, includeDrafts)) continue;
     if (!icon.pngFileId) {
       skipped.push({ name: icon.name, category: icon.category, reason: "no PNG linked in the sheet" });
       continue;
@@ -235,18 +244,18 @@ export function buildCatalogueModel(input: BuildModelInput): CatalogueModel {
 
   const alphabets: AlphabetSection[] = [];
   for (const cat of input.alphabetCategories) {
+    if (!wanted.has(cat)) continue;
     const icons = byCategory.get(cat);
     if (!icons || icons.length === 0) continue;
     alphabets.push(buildAlphabetSection(cat, icons));
   }
 
-  // Cover: the Most Popular category in sheet order; without it, the first
-  // icon of every regular category.
-  const cover = input.icons.filter(
-    (i) => isActive(i.status) && i.pngFileId && canon(i.category) === canon(COVER_CATEGORY)
-  );
-  const coverKeys =
-    cover.length >= 6 ? cover.map((i) => i.slug) : regular.map((s) => s.items[0].key);
+  // Cover: the Most Popular category in sheet order when it is included;
+  // otherwise icons taken in turn from each included category (letters when
+  // only lettering sets are included).
+  const coverCategory = input.categories.find((c) => canon(c) === canon(COVER_CATEGORY) && !alphabetSet.has(c));
+  const cover = (coverCategory !== undefined && byCategory.get(coverCategory)) || [];
+  const coverKeys = cover.length >= 6 ? cover.map((i) => i.slug) : coverFromSections(regular, alphabets);
 
   const regularCount = regular.reduce((n, s) => n + s.items.length, 0);
   const alphabetCount = alphabets.reduce((n, s) => n + s.count, 0);
@@ -257,6 +266,28 @@ export function buildCatalogueModel(input: BuildModelInput): CatalogueModel {
     skipped,
     counts: { regular: regularCount, alphabet: alphabetCount, total: regularCount + alphabetCount },
   };
+}
+
+/** Up to COVER_FALLBACK_MAX keys: the first of every section, then the second of every section, and so on. */
+function coverFromSections(regular: RegularSection[], alphabets: AlphabetSection[]): string[] {
+  const lists: string[][] =
+    regular.length > 0
+      ? regular.map((s) => s.items.map((i) => i.key))
+      : alphabets.flatMap((s) =>
+          s.families.map((f) => [...(f.letters ?? []).flatMap((g) => (g ? [g.key] : [])), ...f.others.map((g) => g.key)])
+        );
+  const keys: string[] = [];
+  for (let i = 0; keys.length < COVER_FALLBACK_MAX; i++) {
+    let any = false;
+    for (const list of lists) {
+      if (i >= list.length) continue;
+      any = true;
+      keys.push(list[i]);
+      if (keys.length >= COVER_FALLBACK_MAX) break;
+    }
+    if (!any) break;
+  }
+  return keys;
 }
 
 /** Every image key the model needs, once each. */

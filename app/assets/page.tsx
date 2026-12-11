@@ -1,7 +1,6 @@
 import Header from "@/components/Header";
 import { getIconCatalog } from "@/lib/sheets";
 import AssetDownloader from "@/components/AssetDownloader";
-import CatalogueDownloader from "@/components/CatalogueDownloader";
 import { NEW_WINDOW_DAYS, filterNewIcons, getIconAgeIndex } from "@/lib/iconDates";
 
 export const dynamic = "force-dynamic";
@@ -42,15 +41,10 @@ export default async function AssetsPage() {
           </p>
         </header>
 
-        <CatalogueDownloader
-          icons={catalog.icons}
-          categories={catalog.categories}
-          alphabetCategories={catalog.alphabetCategories}
-        />
-
         <AssetDownloader
           icons={catalog.icons}
           categories={catalog.categories}
+          alphabetCategories={catalog.alphabetCategories}
           newSlugs={newSlugs}
           newWindowDays={NEW_WINDOW_DAYS}
         />

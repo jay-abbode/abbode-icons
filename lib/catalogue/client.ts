@@ -21,6 +21,8 @@ export type AssembleInput = {
   icons: ReadonlyArray<CatalogueSourceIcon>;
   categories: ReadonlyArray<string>;
   alphabetCategories: ReadonlyArray<string>;
+  /** Also include icons still marked DRAFT. */
+  includeDrafts?: boolean;
   /** Sends one batch of Drive file ids to /api/catalogue/thumbs. */
   fetchThumbs: (ids: string[]) => Promise<ThumbsResponse>;
   /** Loads a file from /fonts. */
@@ -50,11 +52,11 @@ function fromBase64(b64: string): Uint8Array {
 }
 
 export async function assembleCatalogue(input: AssembleInput): Promise<AssembleResult> {
-  const { icons, categories, alphabetCategories } = input;
+  const { icons, categories, alphabetCategories, includeDrafts } = input;
   const now = input.now ?? new Date();
 
-  const wantedModel = buildCatalogueModel({ icons, categories, alphabetCategories });
-  if (wantedModel.counts.total === 0) throw new Error("There are no active icons to put in the catalogue.");
+  const wantedModel = buildCatalogueModel({ icons, categories, alphabetCategories, includeDrafts });
+  if (wantedModel.counts.total === 0) throw new Error("There are no icons to put in the catalogue.");
 
   const bySlug = new Map(icons.map((i) => [i.slug, i]));
   const wanted = new Set(modelImageKeys(wantedModel));
@@ -113,6 +115,7 @@ export async function assembleCatalogue(input: AssembleInput): Promise<AssembleR
     icons: usable,
     categories,
     alphabetCategories,
+    includeDrafts,
     monthLabel,
     fonts: { display, body },
     images,
